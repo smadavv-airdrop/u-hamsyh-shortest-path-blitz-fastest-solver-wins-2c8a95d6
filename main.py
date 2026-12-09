@@ -6,6 +6,15 @@ exact least total weight of a directed path from s to t, or -1 when t cannot
 be reached. Weights are non-negative integers, so Dijkstra with a binary heap
 is exact; queries are grouped by source so each source is searched once, and
 the search stops as soon as that source's last target is settled.
+
+The hot loop is kept cheap on purpose:
+
+- the heap holds one packed integer per entry (the distance shifted above the
+  node id) rather than a tuple, which is what most of the time goes on;
+- a target-count array marks the nodes a search is waiting for, so the check
+  per settled node is an array read instead of a hash lookup;
+- answers are read off the distance array afterwards, and only the nodes a
+  search touched are reset, so nothing is copied per source.
 """
 
 import os
@@ -33,13 +42,11 @@ def solve(data):
     m = nums[1]
     q = nums[2]
 
-    # Queries first: they tell us which sources are worth searching.
+    # Queries first: they decide which sources are worth searching.
     qbase = 3 + 3 * m
     qs = nums[qbase:qbase + 2 * q:2]
     qt = nums[qbase + 1:qbase + 2 * q:2]
-
-    # Distinct (source, target) pairs, grouped by source.
-    pairs = list(set(zip(qs, qt)))
+    pairs = set(zip(qs, qt))
     by_src = {}
     for s, t in pairs:
         bucket = by_src.get(s)
@@ -48,35 +55,22 @@ def solve(data):
         else:
             bucket.append(t)
 
-    # Compressed adjacency: edges of u sit at [start[u], start[u+1]).
-    deg = [0] * (n + 1)
+    # Adjacency as one small tuple per edge, grouped by its source.
+    adj = [[] for _ in range(n)]
     if m:
         us = nums[3:3 + 3 * m:3]
-        for u in us:
-            deg[u + 1] += 1
-        total = 0
-        for i in range(n + 1):
-            total += deg[i]
-            deg[i] = total
-        start = deg
-        to = [0] * m
-        wt = [0] * m
-        pos = start[:]
-        k = 3
-        for i in range(m):
-            u = us[i]
-            j = pos[u]
-            pos[u] = j + 1
-            to[j] = nums[k + 1]
-            wt[j] = nums[k + 2]
-            k += 3
-    else:
-        start = [0] * (n + 1)
-        to = []
-        wt = []
+        vs = nums[4:3 + 3 * m:3]
+        ws = nums[5:3 + 3 * m:3]
+        for u, v, w in zip(us, vs, ws):
+            adj[u].append((v, w))
 
+    # Node ids sit in the low bits of every heap entry, distances above them.
+    shift = max(1, (n - 1).bit_length())
+    mask = (1 << shift) - 1
     dist = [INF] * n
     stamp = [0] * n
+    settled = [0] * n
+    wanted_count = [0] * n
     gen = 0
     push = heappush
     pop = heappop
@@ -87,36 +81,36 @@ def solve(data):
         gen += 1
         stamp[s] = gen
         dist[s] = 0
-        heap = [(0, s)]
-        wanted = set(targets)
-        remaining = len(wanted)
+        touched = [s]
+        for t in targets:
+            wanted_count[t] = 1
+        remaining = len(targets)
+        heap = [s]
         while heap:
-            d, u = pop(heap)
+            key = pop(heap)
+            u = key & mask
+            d = key >> shift
             if d > dist[u]:
                 continue
-            if u in wanted:
-                answer[(s, u)] = d
+            settled[u] = gen
+            if wanted_count[u]:
                 remaining -= 1
                 if not remaining:
                     break
-            j = start[u]
-            end = start[u + 1]
-            while j < end:
-                v = to[j]
-                nd = d + wt[j]
-                if stamp[v] == gen:
-                    if nd < dist[v]:
-                        dist[v] = nd
-                        push(heap, (nd, v))
-                else:
-                    stamp[v] = gen
+            for v, w in adj[u]:
+                nd = d + w
+                if nd < dist[v]:
                     dist[v] = nd
-                    push(heap, (nd, v))
-                j += 1
-        # Anything the search never settled is unreachable from s.
+                    if stamp[v] != gen:
+                        stamp[v] = gen
+                        touched.append(v)
+                    push(heap, (nd << shift) | v)
+        # A target the search never settled cannot be reached from s.
         for t in targets:
-            if (s, t) not in answer:
-                answer[(s, t)] = -1
+            answer[(s, t)] = dist[t] if settled[t] == gen else -1
+            wanted_count[t] = 0
+        for v in touched:
+            dist[v] = INF
 
     return "\n".join(str(answer[(s, t)]) for s, t in zip(qs, qt)) + "\n"
 
